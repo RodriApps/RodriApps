@@ -1,0 +1,234 @@
+{
+  "entities": {
+    "AlarmStation": {
+      "title": "AlarmStation",
+      "description": "Estación principal de Rodri-Alarmas 2 Pro que coordina el modo bypass y el estado de alarma activa entre dispositivos.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID del propietario autenticado con Google.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "bypassPrincipal": {
+          "type": "boolean",
+          "description": "Si es true, la cámara del dispositivo principal se omite y solo vigilan los sensores extra, manteniendo la bocina en el principal."
+        },
+        "activeAlertType": {
+          "type": "string",
+          "enum": ["none", "fire", "assault", "earthquake", "motion"],
+          "description": "Tipo de alarma activa actualmente en la estación."
+        },
+        "activeAlertSource": {
+          "type": "string",
+          "description": "Nombre del sensor o dispositivo que disparó la alarma activa.",
+          "minLength": 0,
+          "maxLength": 80
+        },
+        "activeAlertReason": {
+          "type": "string",
+          "description": "Motivo o descripción de la alerta activa.",
+          "minLength": 0,
+          "maxLength": 200
+        },
+        "activeAlertId": {
+          "type": "string",
+          "description": "Identificador de la alerta activa actual.",
+          "minLength": 0,
+          "maxLength": 128
+        },
+        "armMode": {
+          "type": "string",
+          "enum": ["idle", "counting", "armed", "entry_delay"],
+          "description": "Estado de armado por movimiento coordinado desde el dispositivo principal."
+        },
+        "armSensitivity": {
+          "type": "integer",
+          "description": "Sensibilidad de movimiento para Armar (10 a 95)."
+        },
+        "remoteAiWatch": {
+          "type": "boolean",
+          "description": "Indica si los sensores extra deben activar la vigilancia IA remota (fuego/asalto)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Marca temporal de creación validada por servidor."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Marca temporal de actualización validada por servidor."
+        }
+      },
+      "required": [
+        "ownerId",
+        "bypassPrincipal",
+        "activeAlertType",
+        "activeAlertSource",
+        "activeAlertReason",
+        "activeAlertId",
+        "armMode",
+        "armSensitivity",
+        "remoteAiWatch",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "RemoteSensor": {
+      "title": "RemoteSensor",
+      "description": "Dispositivo extra conectado como sensor de cámara remota para una estación.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID del propietario autenticado.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "stationId": {
+          "type": "string",
+          "description": "ID de la estación principal a la que pertenece este sensor.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "description": "Nombre descriptivo del sensor extra.",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "watching": {
+          "type": "boolean",
+          "description": "Indica si la cámara IA del sensor extra está vigilando activamente."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["online", "paused", "alert"],
+          "description": "Estado operativo actual del sensor."
+        },
+        "lastObservation": {
+          "type": "string",
+          "description": "Última lectura breve del sensor remoto.",
+          "minLength": 0,
+          "maxLength": 200
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Marca temporal de creación."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Marca temporal de última actualización."
+        }
+      },
+      "required": [
+        "ownerId",
+        "stationId",
+        "name",
+        "watching",
+        "status",
+        "lastObservation",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "StationAlert": {
+      "title": "StationAlert",
+      "description": "Evento de emergencia detectado por un sensor extra o el dispositivo principal.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID del propietario autenticado.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "stationId": {
+          "type": "string",
+          "description": "ID de la estación principal.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sensorId": {
+          "type": "string",
+          "description": "ID del dispositivo que originó la alerta.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sensorName": {
+          "type": "string",
+          "description": "Nombre legible del sensor origen.",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "type": {
+          "type": "string",
+          "enum": ["fire", "assault", "earthquake", "motion"],
+          "description": "Tipo de emergencia detectada."
+        },
+        "reason": {
+          "type": "string",
+          "description": "Detalle de la detección.",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "silenced"],
+          "description": "Estado de la alerta (activa o silenciada)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Marca temporal de creación."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Marca temporal de actualización."
+        }
+      },
+      "required": [
+        "ownerId",
+        "stationId",
+        "sensorId",
+        "sensorName",
+        "type",
+        "reason",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/alarmStations/{stationId}": {
+      "schema": {
+        "$ref": "#/entities/AlarmStation"
+      },
+      "description": "Estado central de la estación de alarmas perteneciente a un usuario."
+    },
+    "/alarmStations/{stationId}/sensors/{sensorId}": {
+      "schema": {
+        "$ref": "#/entities/RemoteSensor"
+      },
+      "description": "Sensores extra conectados a la estación para vigilancia remota."
+    },
+    "/alarmStations/{stationId}/alerts/{alertId}": {
+      "schema": {
+        "$ref": "#/entities/StationAlert"
+      },
+      "description": "Alertas emitidas por sensores extra o el panel principal."
+    }
+  }
+}

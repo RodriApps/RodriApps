@@ -1,0 +1,6 @@
+{
+  "name": "Rodri Cloud",
+  "description": "Directorio oficial de las páginas web creadas por Rodri: CostaBank, El rey Del Perro, Rodri-Hydrogen y Rodri-Alarmas 2 Pro.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

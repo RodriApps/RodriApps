@@ -1,0 +1,314 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isStationOwner(stationId) {
+      return isVerified() &&
+        stationId == request.auth.uid &&
+        exists(/databases/$(database)/documents/alarmStations/$(stationId)) &&
+        get(/databases/$(database)/documents/alarmStations/$(stationId)).data.ownerId == request.auth.uid;
+    }
+
+    function isValidStation(data) {
+      return data.keys().hasAll([
+          'ownerId',
+          'bypassPrincipal',
+          'activeAlertType',
+          'activeAlertSource',
+          'activeAlertReason',
+          'activeAlertId',
+          'armMode',
+          'armSensitivity',
+          'remoteAiWatch',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId',
+          'bypassPrincipal',
+          'activeAlertType',
+          'activeAlertSource',
+          'activeAlertReason',
+          'activeAlertId',
+          'armMode',
+          'armSensitivity',
+          'remoteAiWatch',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        data.ownerId == request.auth.uid &&
+        data.bypassPrincipal is bool &&
+        data.activeAlertType is string &&
+        data.activeAlertType in ['none', 'fire', 'assault', 'earthquake', 'motion'] &&
+        data.activeAlertSource is string &&
+        data.activeAlertSource.size() <= 80 &&
+        data.activeAlertReason is string &&
+        data.activeAlertReason.size() <= 200 &&
+        data.activeAlertId is string &&
+        data.activeAlertId.size() <= 128 &&
+        data.armMode is string &&
+        data.armMode in ['idle', 'counting', 'armed', 'entry_delay'] &&
+        data.armSensitivity is int &&
+        data.armSensitivity >= 10 &&
+        data.armSensitivity <= 95 &&
+        data.remoteAiWatch is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSensor(data, stationId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'stationId',
+          'name',
+          'watching',
+          'status',
+          'lastObservation',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId',
+          'stationId',
+          'name',
+          'watching',
+          'status',
+          'lastObservation',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        data.ownerId == request.auth.uid &&
+        isValidId(data.stationId) &&
+        data.stationId == stationId &&
+        data.name is string &&
+        data.name.size() >= 1 &&
+        data.name.size() <= 40 &&
+        data.watching is bool &&
+        data.status is string &&
+        data.status in ['online', 'paused', 'alert'] &&
+        data.lastObservation is string &&
+        data.lastObservation.size() <= 200 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAlert(data, stationId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'stationId',
+          'sensorId',
+          'sensorName',
+          'type',
+          'reason',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId',
+          'stationId',
+          'sensorId',
+          'sensorName',
+          'type',
+          'reason',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        data.ownerId == request.auth.uid &&
+        isValidId(data.stationId) &&
+        data.stationId == stationId &&
+        isValidId(data.sensorId) &&
+        data.sensorName is string &&
+        data.sensorName.size() >= 1 &&
+        data.sensorName.size() <= 40 &&
+        data.type is string &&
+        data.type in ['fire', 'assault', 'earthquake', 'motion'] &&
+        data.reason is string &&
+        data.reason.size() >= 1 &&
+        data.reason.size() <= 200 &&
+        data.status is string &&
+        data.status in ['active', 'silenced'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    match /alarmStations/{stationId} {
+      allow get: if isVerified() &&
+        isValidId(stationId) &&
+        stationId == request.auth.uid &&
+        (resource == null || existing().ownerId == request.auth.uid);
+
+      allow create: if isVerified() &&
+        isValidId(stationId) &&
+        stationId == request.auth.uid &&
+        isValidStation(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerified() &&
+        isValidId(stationId) &&
+        stationId == request.auth.uid &&
+        isValidStation(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          // Action: Toggle Bypass Mode on Principal Device
+          incoming().diff(existing()).affectedKeys().hasOnly(['bypassPrincipal', 'updatedAt']) ||
+          // Action: Control Remote Arming, Sensitivity, and AI Watch from Principal
+          incoming().diff(existing()).affectedKeys().hasOnly(['armMode', 'armSensitivity', 'remoteAiWatch', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['armMode', 'armSensitivity', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['armMode', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['armSensitivity', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['remoteAiWatch', 'updatedAt']) ||
+          // Action: Trigger Active Alert from Principal or Extra Sensor
+          (incoming().activeAlertType != 'none' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'activeAlertType',
+              'activeAlertSource',
+              'activeAlertReason',
+              'activeAlertId',
+              'updatedAt'
+            ])) ||
+          // Action: Silence Active Alert (with optional disarm)
+          (incoming().activeAlertType == 'none' &&
+            incoming().activeAlertSource == '' &&
+            incoming().activeAlertReason == '' &&
+            incoming().activeAlertId == '' && (
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'activeAlertType',
+                'activeAlertSource',
+                'activeAlertReason',
+                'activeAlertId',
+                'updatedAt'
+              ]) ||
+              (incoming().armMode == 'idle' &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'activeAlertType',
+                  'activeAlertSource',
+                  'activeAlertReason',
+                  'activeAlertId',
+                  'armMode',
+                  'updatedAt'
+                ]))
+            ))
+        );
+
+      allow delete: if false;
+
+      match /sensors/{sensorId} {
+        allow get: if isValidId(stationId) &&
+          isValidId(sensorId) &&
+          isStationOwner(stationId) &&
+          (resource == null || existing().ownerId == request.auth.uid);
+
+        allow list: if isVerified() &&
+          stationId == request.auth.uid &&
+          existing().ownerId == request.auth.uid;
+
+        allow create: if isVerified() &&
+          isValidId(stationId) &&
+          isValidId(sensorId) &&
+          isValidSensor(incoming(), stationId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          isStationOwner(stationId);
+
+        allow update: if isVerified() &&
+          isValidId(stationId) &&
+          isValidId(sensorId) &&
+          isValidSensor(incoming(), stationId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().stationId == existing().stationId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          isStationOwner(stationId) && (
+            // Action: Rename sensor
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt']) ||
+            // Action: Update sensor watching / status / observation
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'watching',
+              'status',
+              'lastObservation',
+              'updatedAt'
+            ])
+          );
+
+        allow delete: if isValidId(stationId) &&
+          isValidId(sensorId) &&
+          isStationOwner(stationId) &&
+          existing().ownerId == request.auth.uid;
+      }
+
+      match /alerts/{alertId} {
+        allow get: if isValidId(stationId) &&
+          isValidId(alertId) &&
+          isStationOwner(stationId) &&
+          (resource == null || existing().ownerId == request.auth.uid);
+
+        allow list: if isVerified() &&
+          stationId == request.auth.uid &&
+          existing().ownerId == request.auth.uid;
+
+        allow create: if isVerified() &&
+          isValidId(stationId) &&
+          isValidId(alertId) &&
+          isValidAlert(incoming(), stationId) &&
+          incoming().status == 'active' &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          isStationOwner(stationId);
+
+        allow update: if isVerified() &&
+          isValidId(stationId) &&
+          isValidId(alertId) &&
+          isValidAlert(incoming(), stationId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().stationId == existing().stationId &&
+          incoming().sensorId == existing().sensorId &&
+          incoming().sensorName == existing().sensorName &&
+          incoming().type == existing().type &&
+          incoming().reason == existing().reason &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          // Terminal State Locking: cannot modify once silenced
+          existing().status == 'active' &&
+          isStationOwner(stationId) && (
+            // Action: Silence active alert
+            (incoming().status == 'silenced' &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+          );
+
+        allow delete: if false;
+      }
+    }
+  }
+}
