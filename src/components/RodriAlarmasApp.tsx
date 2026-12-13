@@ -11,6 +11,7 @@ import {
   KeyRound,
   Lock,
   LogOut,
+  Maximize2,
   Radio,
   RefreshCw,
   ScanEye,
@@ -20,9 +21,11 @@ import {
   Timer,
   Trash2,
   UserCheck,
+  Video,
   Volume2,
   Waves,
   Wifi,
+  X,
 } from 'lucide-react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
@@ -106,6 +109,16 @@ interface RemoteSensorItem {
   status: 'online' | 'paused' | 'alert';
   lastObservation: string;
   updatedAtMs: number;
+}
+
+interface LiveSensorPresence {
+  id: string;
+  name: string;
+  cameraActive: boolean;
+  watching: boolean;
+  motionPct: number;
+  facingMode: 'environment' | 'user';
+  updatedAt: number;
 }
 
 const LOCAL_SAMPLE_W = 120;
@@ -253,8 +266,38 @@ export function RodriAlarmasApp({ onBack }: RodriAlarmasAppProps) {
 
   const [events, setEvents] = useState<AlarmEvent[]>([]);
 
+  // Live WebSocket Camera Relay (Extra Sensors -> Principal CCTV View)
+  const cameraWsRef = useRef<WebSocket | null>(null);
+  const wsAuthedRef = useRef(false);
+  const wsReconnectTimerRef = useRef<number | null>(null);
+  const streamCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const streamTimerRef = useRef<number | null>(null);
+  const feedImgRefs = useRef<Record<string, HTMLImageElement | null>>({});
+  const focusedFeedImgRef = useRef<HTMLImageElement | null>(null);
+  const latestFramesRef = useRef<Record<string, string>>({});
+  const [wsConnected, setWsConnected] = useState(false);
+  const [remoteWatchersCount, setRemoteWatchersCount] = useState(0);
+  const [sensorFocusedByPrincipal, setSensorFocusedByPrincipal] = useState(false);
+  const [liveSensorPresence, setLiveSensorPresence] = useState<Record<string, LiveSensorPresence>>({});
+  const [hasFrameMap, setHasFrameMap] = useState<Record<string, boolean>>({});
+  const [focusedSensorId, setFocusedSensorId] = useState<string | null>(null);
+
+  const deviceRoleRef = useRef<DeviceRole>(deviceRole);
+  const cameraActiveRef = useRef(cameraActive);
+  const aiSensorsActiveRef = useRef(aiSensorsActive);
+  const sensorNameRef = useRef(sensorName);
+  const facingModeRef = useRef(facingMode);
+  const lastMotionPctRef = useRef(lastMotionPct);
+  const focusedSensorIdRef = useRef<string | null>(focusedSensorId);
+  const firebaseUserRef = useRef<User | null>(firebaseUser);
+  const wsCommandHandlerRef = useRef<(action: string) => void>(() => {});
+
   const isBypassed = deviceRole === 'principal' && stationState.bypassPrincipal;
   const motionThresholdPct = Math.max(2, Math.round(31 - motionSensitivity * 0.3));
+
+  useEffect(() => {
+    firebaseUserRef.current = firebaseUser;
+  }, [firebaseUser]);
 
   useEffect(() => {
     activeAlarmRef.current = activeAlarm;
@@ -263,6 +306,34 @@ export function RodriAlarmasApp({ onBack }: RodriAlarmasAppProps) {
   useEffect(() => {
     armStateRef.current = armState;
   }, [armState]);
+
+  useEffect(() => {
+    deviceRoleRef.current = deviceRole;
+  }, [deviceRole]);
+
+  useEffect(() => {
+    cameraActiveRef.current = cameraActive;
+  }, [cameraActive]);
+
+  useEffect(() => {
+    aiSensorsActiveRef.current = aiSensorsActive;
+  }, [aiSensorsActive]);
+
+  useEffect(() => {
+    sensorNameRef.current = sensorName;
+  }, [sensorName]);
+
+  useEffect(() => {
+    facingModeRef.current = facingMode;
+  }, [facingMode]);
+
+  useEffect(() => {
+    lastMotionPctRef.current = lastMotionPct;
+  }, [lastMotionPct]);
+
+  useEffect(() => {
+    focusedSensorIdRef.current = focusedSensorId;
+  }, [focusedSensorId]);
 
   if (fatalFirestoreError) {
     throw fatalFirestoreError;
@@ -992,6 +1063,13 @@ export function RodriAlarmasApp({ onBack }: RodriAlarmasAppProps) {
         lastStationAiWatchRef.current = null;
         lastStationSensitivityRef.current = null;
         lastPrincipalMirroredArmModeRef.current = null;
+        latestFramesRef.current = {};
+        setLiveSensorPresence({});
+        setHasFrameMap({});
+        setFocusedSensorId(null);
+        setWsConnected(false);
+        setRemoteWatchersCount(0);
+        setSensorFocusedByPrincipal(false);
       }
     });
     return unsub;
@@ -1034,7 +1112,9 @@ export function RodriAlarmasApp({ onBack }: RodriAlarmasAppProps) {
                 ? Math.min(95, Math.max(10, Math.round(d.armSensitivity)))
                 : 70;
             const safeArmMode =
-              d.armMode === 'counting' || d.armMode === 'armed' ? d.armMode : 'idle';
+              d.armMode === 'counting' || d.armMode === 'armed' || d.armMode === 'entry_delay'
+                ? d.armMode
+                : 'idle';
             await updateDoc(stationRef, {
               armMode: safeArmMode,
               armSensitivity: safeSens,
@@ -1656,6 +1736,358 @@ export function RodriAlarmasApp({ onBack }: RodriAlarmasAppProps) {
     };
   }, [seismicMonitorActive, fetchVenezuelaQuakes]);
 
+  // Real-time authenticated WebSocket Camera Relay (Extra Sensors <-> Principal)
+  useEffect(() => {
+    const uid = firebaseUser?.uid;
+    if (!authReady || !uid || !stationReady) {
+      if (wsReconnectTimerRef.current !== null) {
+        window.clearTimeout(wsReconnectTimerRef.current);
+        wsReconnectTimerRef.current = null;
+      }
+      if (cameraWsRef.current) {
+        try {
+          cameraWsRef.current.close();
+        } catch {
+          // Ignore
+        }
+        cameraWsRef.current = null;
+      }
+      wsAuthedRef.current = false;
+      setWsConnected(false);
+      setRemoteWatchersCount(0);
+      setSensorFocusedByPrincipal(false);
+      return;
+    }
+
+    let disposed = false;
+
+    const connectWs = () => {
+      if (disposed) return;
+      const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const wsUrl = `${wsProto}//${window.location.host}/ws/camera-stream`;
+
+      let ws: WebSocket;
+      try {
+        ws = new WebSocket(wsUrl);
+      } catch {
+        wsReconnectTimerRef.current = window.setTimeout(connectWs, 2500);
+        return;
+      }
+
+      cameraWsRef.current = ws;
+
+      ws.onopen = async () => {
+        if (disposed || ws.readyState !== WebSocket.OPEN) return;
+        const activeUser = firebaseUserRef.current;
+        if (!activeUser) return;
+        try {
+          const idToken = await activeUser.getIdToken();
+          if (disposed || ws.readyState !== WebSocket.OPEN) return;
+          ws.send(
+            JSON.stringify({
+              type: 'hello',
+              idToken,
+              deviceId,
+              role: deviceRoleRef.current,
+              sensorName: sensorNameRef.current,
+              cameraActive: cameraActiveRef.current,
+              watching: aiSensorsActiveRef.current || armStateRef.current === 'armed',
+              facingMode: facingModeRef.current,
+              motionPct: lastMotionPctRef.current,
+            })
+          );
+        } catch {
+          try {
+            ws.close();
+          } catch {
+            // Ignore
+          }
+        }
+      };
+
+      ws.onmessage = (event) => {
+        if (disposed) return;
+        let msg: Record<string, unknown>;
+        try {
+          msg = JSON.parse(String(event.data)) as Record<string, unknown>;
+        } catch {
+          return;
+        }
+
+        if (msg.type === 'welcome') {
+          wsAuthedRef.current = true;
+          setWsConnected(true);
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(
+              JSON.stringify({
+                type: 'status',
+                role: deviceRoleRef.current,
+                sensorName: sensorNameRef.current,
+                cameraActive: cameraActiveRef.current,
+                watching: aiSensorsActiveRef.current || armStateRef.current === 'armed',
+                facingMode: facingModeRef.current,
+                motionPct: lastMotionPctRef.current,
+              })
+            );
+            if (deviceRoleRef.current === 'principal' && focusedSensorIdRef.current) {
+              ws.send(
+                JSON.stringify({
+                  type: 'focus',
+                  sensorId: focusedSensorIdRef.current,
+                })
+              );
+            }
+          }
+          return;
+        }
+
+        if (msg.type === 'sensors_presence' && Array.isArray(msg.sensors)) {
+          const nextMap: Record<string, LiveSensorPresence> = {};
+          for (const raw of msg.sensors) {
+            if (!raw || typeof raw !== 'object') continue;
+            const s = raw as Record<string, unknown>;
+            if (typeof s.id !== 'string') continue;
+            nextMap[s.id] = {
+              id: s.id,
+              name: typeof s.name === 'string' ? s.name : 'Sensor Extra',
+              cameraActive: Boolean(s.cameraActive),
+              watching: Boolean(s.watching),
+              motionPct: typeof s.motionPct === 'number' ? s.motionPct : 0,
+              facingMode: s.facingMode === 'user' ? 'user' : 'environment',
+              updatedAt: typeof s.updatedAt === 'number' ? s.updatedAt : Date.now(),
+            };
+          }
+          setLiveSensorPresence(nextMap);
+
+          // Clear stale frames for sensors that stopped their camera or disconnected
+          let clearedAny = false;
+          for (const existingId of Object.keys(latestFramesRef.current)) {
+            const p = nextMap[existingId];
+            if (!p || !p.cameraActive) {
+              delete latestFramesRef.current[existingId];
+              clearedAny = true;
+            }
+          }
+          if (clearedAny) {
+            setHasFrameMap((prev) => {
+              const copy = { ...prev };
+              for (const k of Object.keys(copy)) {
+                const p = nextMap[k];
+                if (!p || !p.cameraActive) {
+                  delete copy[k];
+                }
+              }
+              return copy;
+            });
+          }
+          return;
+        }
+
+        if (msg.type === 'watchers') {
+          const count = typeof msg.count === 'number' ? msg.count : 0;
+          setRemoteWatchersCount(count);
+          setSensorFocusedByPrincipal(Boolean(msg.focused));
+          return;
+        }
+
+        if (msg.type === 'frame' && typeof msg.sensorId === 'string' && typeof msg.dataUrl === 'string') {
+          const sid = msg.sensorId;
+          const dataUrl = msg.dataUrl;
+          latestFramesRef.current[sid] = dataUrl;
+
+          const tileImg = feedImgRefs.current[sid];
+          if (tileImg && tileImg.src !== dataUrl) {
+            tileImg.src = dataUrl;
+          }
+          if (focusedSensorIdRef.current === sid && focusedFeedImgRef.current) {
+            focusedFeedImgRef.current.src = dataUrl;
+          }
+
+          const nextMotion = typeof msg.motionPct === 'number' ? msg.motionPct : 0;
+          const nextWatching = Boolean(msg.watching);
+          const nextFacing = msg.facingMode === 'user' ? 'user' : 'environment';
+          const nextName = typeof msg.sensorName === 'string' ? msg.sensorName : 'Sensor Extra';
+
+          setHasFrameMap((prev) => (prev[sid] ? prev : { ...prev, [sid]: true }));
+          setLiveSensorPresence((prev) => {
+            const existing = prev[sid];
+            if (
+              existing &&
+              existing.cameraActive &&
+              existing.motionPct === nextMotion &&
+              existing.watching === nextWatching &&
+              existing.facingMode === nextFacing &&
+              existing.name === nextName
+            ) {
+              return prev;
+            }
+            return {
+              ...prev,
+              [sid]: {
+                id: sid,
+                name: nextName,
+                cameraActive: true,
+                watching: nextWatching,
+                motionPct: nextMotion,
+                facingMode: nextFacing,
+                updatedAt: Date.now(),
+              },
+            };
+          });
+          return;
+        }
+
+        if (msg.type === 'command' && typeof msg.action === 'string') {
+          wsCommandHandlerRef.current(msg.action);
+        }
+      };
+
+      ws.onclose = () => {
+        if (cameraWsRef.current === ws) {
+          cameraWsRef.current = null;
+        }
+        wsAuthedRef.current = false;
+        if (!disposed) {
+          setWsConnected(false);
+          setRemoteWatchersCount(0);
+          setSensorFocusedByPrincipal(false);
+          if (wsReconnectTimerRef.current !== null) {
+            window.clearTimeout(wsReconnectTimerRef.current);
+          }
+          wsReconnectTimerRef.current = window.setTimeout(connectWs, 2200);
+        }
+      };
+
+      ws.onerror = () => {
+        try {
+          ws.close();
+        } catch {
+          // Ignore
+        }
+      };
+    };
+
+    connectWs();
+
+    return () => {
+      disposed = true;
+      wsAuthedRef.current = false;
+      if (wsReconnectTimerRef.current !== null) {
+        window.clearTimeout(wsReconnectTimerRef.current);
+        wsReconnectTimerRef.current = null;
+      }
+      if (cameraWsRef.current) {
+        try {
+          cameraWsRef.current.close();
+        } catch {
+          // Ignore
+        }
+        cameraWsRef.current = null;
+      }
+      setWsConnected(false);
+      setRemoteWatchersCount(0);
+      setSensorFocusedByPrincipal(false);
+    };
+  }, [authReady, deviceId, firebaseUser?.uid, stationReady]);
+
+  // Sync device status & Principal focus changes over WebSocket
+  useEffect(() => {
+    const ws = cameraWsRef.current;
+    if (!ws || !wsAuthedRef.current || ws.readyState !== WebSocket.OPEN) return;
+    ws.send(
+      JSON.stringify({
+        type: 'status',
+        role: deviceRole,
+        sensorName,
+        cameraActive,
+        watching: aiSensorsActive || armState === 'armed',
+        facingMode,
+        motionPct: lastMotionPctRef.current,
+      })
+    );
+  }, [aiSensorsActive, armState, cameraActive, deviceRole, facingMode, sensorName, wsConnected]);
+
+  useEffect(() => {
+    const ws = cameraWsRef.current;
+    if (!ws || !wsAuthedRef.current || ws.readyState !== WebSocket.OPEN) return;
+    if (deviceRole !== 'principal') return;
+    ws.send(
+      JSON.stringify({
+        type: 'focus',
+        sensorId: focusedSensorId,
+      })
+    );
+  }, [deviceRole, focusedSensorId, wsConnected]);
+
+  // Extra Sensor: stream live camera frames whenever at least one Principal dashboard is connected
+  useEffect(() => {
+    if (streamTimerRef.current !== null) {
+      window.clearInterval(streamTimerRef.current);
+      streamTimerRef.current = null;
+    }
+
+    if (deviceRole !== 'sensor' || !cameraActive || !wsConnected || remoteWatchersCount <= 0) {
+      return;
+    }
+
+    const captureAndSend = () => {
+      const ws = cameraWsRef.current;
+      const video = videoRef.current;
+      if (
+        !ws ||
+        !wsAuthedRef.current ||
+        ws.readyState !== WebSocket.OPEN ||
+        ws.bufferedAmount > 160_000 ||
+        !video ||
+        video.readyState < 2 ||
+        video.videoWidth === 0
+      ) {
+        return;
+      }
+
+      if (!streamCanvasRef.current) {
+        streamCanvasRef.current = document.createElement('canvas');
+      }
+      const canvas = streamCanvasRef.current;
+      const maxSide = sensorFocusedByPrincipal ? 480 : 320;
+      const scale = Math.min(1, maxSide / Math.max(video.videoWidth, video.videoHeight));
+      const targetWidth = Math.max(120, Math.round(video.videoWidth * scale));
+      const targetHeight = Math.max(120, Math.round(video.videoHeight * scale));
+
+      if (canvas.width !== targetWidth || canvas.height !== targetHeight) {
+        canvas.width = targetWidth;
+        canvas.height = targetHeight;
+      }
+
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+      const dataUrl = canvas.toDataURL('image/jpeg', sensorFocusedByPrincipal ? 0.62 : 0.54);
+
+      ws.send(
+        JSON.stringify({
+          type: 'frame',
+          dataUrl,
+          motionPct: lastMotionPctRef.current,
+          watching: aiSensorsActiveRef.current || armStateRef.current === 'armed',
+          facingMode: facingModeRef.current,
+        })
+      );
+    };
+
+    captureAndSend();
+    const intervalMs = sensorFocusedByPrincipal ? 120 : 170;
+    streamTimerRef.current = window.setInterval(captureAndSend, intervalMs);
+
+    return () => {
+      if (streamTimerRef.current !== null) {
+        window.clearInterval(streamTimerRef.current);
+        streamTimerRef.current = null;
+      }
+    };
+  }, [cameraActive, deviceRole, remoteWatchersCount, sensorFocusedByPrincipal, wsConnected]);
+
   // Cleanup on unmount
   useEffect(() => {
     return () => {
@@ -1681,6 +2113,18 @@ export function RodriAlarmasApp({ onBack }: RodriAlarmasAppProps) {
       stopCameraStream();
     };
   }, [stopCameraStream]);
+
+  // Close expanded sensor camera modal on Escape
+  useEffect(() => {
+    if (!focusedSensorId) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setFocusedSensorId(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [focusedSensorId]);
 
   // Unlock Web Audio cleanly on first user interaction
   useEffect(() => {
@@ -1782,14 +2226,25 @@ export function RodriAlarmasApp({ onBack }: RodriAlarmasAppProps) {
     setDeviceRole(nextRole);
 
     if (nextRole === 'sensor') {
+      setFocusedSensorId(null);
+      let camReady = cameraActive;
+      if (!camReady) {
+        camReady = await startCameraStream(facingMode);
+      }
       const isWatching = aiSensorsActive || armState === 'armed';
       await syncRemoteSensorDoc(
         isWatching,
         isWatching ? 'online' : 'paused',
-        lastObservation,
+        camReady ? 'Cámara lista y transmitiendo en vivo' : lastObservation,
         true
       );
-      pushEvent('scan', 'Sistema', `Este dispositivo ahora opera como Sensor Extra (${sensorName}).`);
+      pushEvent(
+        'scan',
+        'Sistema',
+        camReady
+          ? `Este dispositivo ahora opera como Sensor Extra (${sensorName}) con cámara en vivo.`
+          : `Este dispositivo ahora opera como Sensor Extra (${sensorName}).`
+      );
     } else {
       const uid = firebaseUser?.uid;
       if (uid && stationReady) {
@@ -1856,6 +2311,16 @@ export function RodriAlarmasApp({ onBack }: RodriAlarmasAppProps) {
     const path = `alarmStations/${uid}/sensors/${targetSensorId}`;
     try {
       await deleteDoc(doc(db, 'alarmStations', uid, 'sensors', targetSensorId));
+      delete latestFramesRef.current[targetSensorId];
+      setHasFrameMap((prev) => {
+        if (!prev[targetSensorId]) return prev;
+        const next = { ...prev };
+        delete next[targetSensorId];
+        return next;
+      });
+      if (focusedSensorId === targetSensorId) {
+        setFocusedSensorId(null);
+      }
     } catch (error) {
       reportFirestoreError(error, OperationType.DELETE, path);
     }
@@ -1925,13 +2390,91 @@ export function RodriAlarmasApp({ onBack }: RodriAlarmasAppProps) {
     }
   };
 
-  const handleFlipCamera = async () => {
+  const handleFlipCamera = useCallback(async () => {
     const nextMode = facingMode === 'environment' ? 'user' : 'environment';
     setFacingMode(nextMode);
     if (cameraActive) {
       await startCameraStream(nextMode);
     }
-  };
+  }, [cameraActive, facingMode, startCameraStream]);
+
+  const sendRemoteCameraCommand = useCallback(
+    (targetSensorId: string, action: 'start_camera' | 'stop_camera' | 'flip_camera') => {
+      const ws = cameraWsRef.current;
+      if (!ws || !wsAuthedRef.current || ws.readyState !== WebSocket.OPEN) {
+        pushEvent('error', 'Sistema', 'Enlace en vivo aún conectándose. Intenta en un segundo.');
+        return;
+      }
+      ws.send(
+        JSON.stringify({
+          type: 'command',
+          targetSensorId,
+          action,
+        })
+      );
+    },
+    [pushEvent]
+  );
+
+  // Keep remote WebSocket command handler fresh for Extra Sensors
+  useEffect(() => {
+    wsCommandHandlerRef.current = (action: string) => {
+      if (deviceRole !== 'sensor') return;
+      if (action === 'start_camera') {
+        void (async () => {
+          const ok = await startCameraStream(facingMode);
+          if (ok) {
+            pushEvent('scan', 'Sensor Extra', 'Principal encendió la cámara en vivo.');
+            void syncRemoteSensorDoc(
+              aiSensorsActive || armState === 'armed',
+              aiSensorsActive || armState === 'armed' ? 'online' : 'paused',
+              'Cámara transmitiendo en vivo al Principal'
+            );
+          } else {
+            void syncRemoteSensorDoc(
+              false,
+              'paused',
+              'No se pudo encender cámara (permiso o dispositivo ocupado)'
+            );
+          }
+        })();
+      } else if (action === 'stop_camera') {
+        if (armStateRef.current === 'entry_delay') return;
+        const wasArmed = armStateRef.current !== 'idle';
+        setAiSensorsActive(false);
+        armStateRef.current = 'idle';
+        setArmState('idle');
+        setArmCountdown(10);
+        stopCameraStream();
+        if (wasArmed && firebaseUser?.uid && stationReady) {
+          void updateDoc(doc(db, 'alarmStations', firebaseUser.uid), {
+            armMode: 'idle',
+            updatedAt: serverTimestamp(),
+          }).catch((error) => {
+            reportFirestoreError(error, OperationType.UPDATE, `alarmStations/${firebaseUser.uid}`);
+          });
+        }
+        void syncRemoteSensorDoc(false, 'paused', 'Cámara apagada desde Principal');
+        pushEvent('scan', 'Sensor Extra', 'Principal apagó la cámara remota.');
+      } else if (action === 'flip_camera') {
+        void handleFlipCamera();
+        pushEvent('scan', 'Sensor Extra', 'Principal cambió el lente de la cámara.');
+      }
+    };
+  }, [
+    aiSensorsActive,
+    armState,
+    deviceRole,
+    facingMode,
+    firebaseUser?.uid,
+    handleFlipCamera,
+    pushEvent,
+    reportFirestoreError,
+    startCameraStream,
+    stationReady,
+    stopCameraStream,
+    syncRemoteSensorDoc,
+  ]);
 
   const verifyAndDisarmWithPin = async (candidate: string) => {
     const clean = candidate.replace(/\D/g, '').slice(0, 4);
@@ -2585,11 +3128,399 @@ export function RodriAlarmasApp({ onBack }: RodriAlarmasAppProps) {
                             principal)
                           </span>
                         </label>
+
+                        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-emerald-500/20 pt-2.5 text-[11px]">
+                          <span className="inline-flex items-center gap-1.5 text-emerald-200">
+                            <span
+                              className={`inline-block h-2 w-2 rounded-full ${
+                                cameraActive && remoteWatchersCount > 0
+                                  ? 'bg-emerald-400'
+                                  : cameraActive
+                                    ? 'bg-amber-400'
+                                    : 'bg-slate-500'
+                              }`}
+                            />
+                            {cameraActive && remoteWatchersCount > 0
+                              ? 'Transmitiendo cámara en vivo al Dispositivo Principal'
+                              : cameraActive
+                                ? 'Cámara lista · Esperando vista desde Principal'
+                                : 'Enciende la cámara abajo para transmitir al Principal'}
+                          </span>
+                          <span className="font-mono text-emerald-300/80">
+                            {wsConnected ? 'Enlace vivo OK' : 'Conectando...'}
+                          </span>
+                        </div>
                       </div>
                     )}
                   </div>
                 )}
               </div>
+
+              {/* Principal Live Camera Wall of Connected Extra Sensors */}
+              {deviceRole === 'principal' && firebaseUser && (() => {
+                const seenIds = new Set<string>();
+                const cameraList: Array<{
+                  id: string;
+                  name: string;
+                  connected: boolean;
+                  cameraActive: boolean;
+                  watching: boolean;
+                  status: RemoteSensorItem['status'];
+                  lastObservation: string;
+                  motionPct: number;
+                  facingMode: 'environment' | 'user';
+                  hasLiveVideo: boolean;
+                }> = [];
+
+                for (const s of remoteSensors) {
+                  seenIds.add(s.id);
+                  const live = liveSensorPresence[s.id];
+                  const connected = Boolean(live);
+                  const camOn = Boolean(live?.cameraActive);
+                  cameraList.push({
+                    id: s.id,
+                    name: live?.name || s.name,
+                    connected,
+                    cameraActive: camOn,
+                    watching: live?.watching ?? s.watching,
+                    status: s.status,
+                    lastObservation: s.lastObservation || 'Conectado a la estación',
+                    motionPct: live?.motionPct ?? 0,
+                    facingMode: live?.facingMode ?? 'environment',
+                    hasLiveVideo: connected && camOn && Boolean(hasFrameMap[s.id]),
+                  });
+                }
+
+                for (const live of Object.values(liveSensorPresence)) {
+                  if (seenIds.has(live.id)) continue;
+                  cameraList.push({
+                    id: live.id,
+                    name: live.name,
+                    connected: true,
+                    cameraActive: live.cameraActive,
+                    watching: live.watching,
+                    status: live.watching ? 'online' : 'paused',
+                    lastObservation: live.cameraActive
+                      ? 'Transmitiendo cámara en vivo'
+                      : 'Cámara en espera',
+                    motionPct: live.motionPct,
+                    facingMode: live.facingMode,
+                    hasLiveVideo: live.cameraActive && Boolean(hasFrameMap[live.id]),
+                  });
+                }
+
+                const focusedCamera = focusedSensorId
+                  ? cameraList.find((c) => c.id === focusedSensorId) ?? null
+                  : null;
+
+                return (
+                  <>
+                    <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-6">
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <Video className="h-4 w-4 text-blue-400" aria-hidden="true" />
+                            <h2 className="font-display text-base font-bold tracking-tight text-white">
+                              Cámaras de Sensores Conectados (En Vivo)
+                            </h2>
+                          </div>
+                          <p className="mt-1 text-xs text-slate-400">
+                            Visualiza en tiempo real lo que graban tus dispositivos añadidos como
+                            Sensor Extra y controla su cámara desde aquí.
+                          </p>
+                        </div>
+
+                        <span
+                          className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 font-mono text-[11px] ${
+                            wsConnected
+                              ? 'border-emerald-500/35 bg-emerald-950/50 text-emerald-300'
+                              : 'border-slate-700 bg-slate-800 text-slate-400'
+                          }`}
+                        >
+                          <span
+                            className={`inline-block h-1.5 w-1.5 rounded-full ${
+                              wsConnected ? 'bg-emerald-400' : 'bg-slate-500'
+                            }`}
+                          />
+                          {wsConnected ? 'STREAM EN VIVO LISTO' : 'CONECTANDO STREAM...'}
+                        </span>
+                      </div>
+
+                      {cameraList.length === 0 ? (
+                        <div className="mt-4 rounded-xl border border-dashed border-slate-800 bg-slate-950/50 p-5 text-center text-xs text-slate-400">
+                          Cuando conectes otro teléfono o pestaña como{' '}
+                          <span className="font-semibold text-slate-200">Sensor Extra</span>, su
+                          cámara aparecerá aquí automáticamente como un monitor CCTV en vivo.
+                        </div>
+                      ) : (
+                        <div
+                          className={`mt-4 grid gap-4 ${
+                            cameraList.length > 1 ? 'grid-cols-1 sm:grid-cols-2' : 'grid-cols-1'
+                          }`}
+                        >
+                          {cameraList.map((cam) => (
+                            <div
+                              key={cam.id}
+                              className={`overflow-hidden rounded-xl border bg-slate-950 ${
+                                cam.status === 'alert'
+                                  ? 'border-red-500/70'
+                                  : cam.hasLiveVideo
+                                    ? 'border-slate-700'
+                                    : 'border-slate-800'
+                              }`}
+                            >
+                              <div className="relative aspect-video w-full bg-slate-950">
+                                <img
+                                  ref={(el) => {
+                                    feedImgRefs.current[cam.id] = el;
+                                    const cached = latestFramesRef.current[cam.id];
+                                    if (el && cached && el.src !== cached) {
+                                      el.src = cached;
+                                    }
+                                  }}
+                                  alt={`Cámara en vivo de ${cam.name}`}
+                                  className={`h-full w-full object-cover ${
+                                    cam.hasLiveVideo ? 'block' : 'hidden'
+                                  }`}
+                                />
+
+                                {!cam.hasLiveVideo && (
+                                  <div className="flex h-full w-full flex-col items-center justify-center p-4 text-center">
+                                    {cam.connected ? (
+                                      <Camera className="h-7 w-7 text-slate-400" aria-hidden="true" />
+                                    ) : (
+                                      <CameraOff className="h-7 w-7 text-slate-600" aria-hidden="true" />
+                                    )}
+                                    <p className="mt-2 text-xs font-semibold text-slate-200">
+                                      {!cam.connected
+                                        ? 'Sensor sin conexión en vivo'
+                                        : cam.cameraActive
+                                          ? 'Recibiendo señal de video...'
+                                          : 'Cámara del sensor en espera'}
+                                    </p>
+                                    {cam.connected && !cam.cameraActive && (
+                                      <button
+                                        type="button"
+                                        onClick={() => sendRemoteCameraCommand(cam.id, 'start_camera')}
+                                        className="mt-3 inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-blue-700"
+                                      >
+                                        <Camera className="h-3.5 w-3.5" aria-hidden="true" />
+                                        <span>Encender Cámara Remota</span>
+                                      </button>
+                                    )}
+                                  </div>
+                                )}
+
+                                {/* CCTV HUD Overlay */}
+                                <div className="pointer-events-none absolute inset-x-0 top-0 flex items-center justify-between bg-gradient-to-b from-black/80 to-transparent px-3 py-2 text-[11px] font-mono text-white">
+                                  <span className="flex items-center gap-1.5 truncate">
+                                    <span
+                                      className={`inline-block h-2 w-2 shrink-0 rounded-full ${
+                                        cam.status === 'alert'
+                                          ? 'bg-red-500'
+                                          : cam.hasLiveVideo
+                                            ? 'bg-emerald-400'
+                                            : cam.connected
+                                              ? 'bg-amber-400'
+                                              : 'bg-slate-500'
+                                      }`}
+                                    />
+                                    <span className="font-bold truncate">{cam.name}</span>
+                                    <span className="text-slate-300">
+                                      · {cam.hasLiveVideo ? 'EN VIVO' : cam.connected ? 'ENLACE' : 'OFFLINE'}
+                                    </span>
+                                  </span>
+                                  <span className="shrink-0 tabular-nums text-slate-200">
+                                    CAMBIO: {cam.motionPct}%
+                                  </span>
+                                </div>
+
+                                {cam.hasLiveVideo && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setFocusedSensorId(cam.id)}
+                                    title="Ampliar cámara"
+                                    aria-label={`Ampliar cámara de ${cam.name}`}
+                                    className="absolute bottom-2 right-2 inline-flex items-center gap-1 rounded-lg border border-white/20 bg-black/70 px-2.5 py-1 text-[11px] font-semibold text-white backdrop-blur-sm transition-colors hover:bg-black/90"
+                                  >
+                                    <Maximize2 className="h-3 w-3" aria-hidden="true" />
+                                    <span>Ampliar</span>
+                                  </button>
+                                )}
+                              </div>
+
+                              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/90 px-3.5 py-2.5 text-[11px]">
+                                <div className="min-w-0 flex-1">
+                                  <p className="truncate text-slate-300">{cam.lastObservation}</p>
+                                </div>
+
+                                {cam.connected && (
+                                  <div className="flex items-center gap-1.5 shrink-0">
+                                    <button
+                                      type="button"
+                                      onClick={() => sendRemoteCameraCommand(cam.id, 'flip_camera')}
+                                      title="Cambiar lente frontal/trasero en sensor"
+                                      className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700"
+                                    >
+                                      <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                                      <span>{cam.facingMode === 'environment' ? 'Trasera' : 'Frontal'}</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        sendRemoteCameraCommand(
+                                          cam.id,
+                                          cam.cameraActive ? 'stop_camera' : 'start_camera'
+                                        )
+                                      }
+                                      className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700"
+                                    >
+                                      {cam.cameraActive ? (
+                                        <>
+                                          <CameraOff className="h-3 w-3" aria-hidden="true" />
+                                          <span>Apagar</span>
+                                        </>
+                                      ) : (
+                                        <>
+                                          <Camera className="h-3 w-3" aria-hidden="true" />
+                                          <span>Encender</span>
+                                        </>
+                                      )}
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Expanded Sensor Camera Modal */}
+                    {focusedCamera && (
+                      <div
+                        className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-4 backdrop-blur-sm"
+                        role="dialog"
+                        aria-modal="true"
+                        aria-label={`Monitor ampliado de ${focusedCamera.name}`}
+                      >
+                        <div className="w-full max-w-3xl overflow-hidden rounded-2xl border border-slate-700 bg-slate-950 shadow-2xl">
+                          <div className="flex items-center justify-between gap-3 border-b border-slate-800 px-5 py-3.5">
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <span
+                                className={`inline-block h-2.5 w-2.5 shrink-0 rounded-full ${
+                                  focusedCamera.hasLiveVideo ? 'bg-emerald-400' : 'bg-amber-400'
+                                }`}
+                              />
+                              <h3 className="font-display text-sm font-bold text-white truncate">
+                                {focusedCamera.name} · Monitor En Vivo
+                              </h3>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => setFocusedSensorId(null)}
+                              aria-label="Cerrar monitor ampliado"
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-700"
+                            >
+                              <X className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>Cerrar</span>
+                            </button>
+                          </div>
+
+                          <div className="relative aspect-video w-full bg-black">
+                            <img
+                              ref={(el) => {
+                                focusedFeedImgRef.current = el;
+                                const cached = latestFramesRef.current[focusedCamera.id];
+                                if (el && cached && el.src !== cached) {
+                                  el.src = cached;
+                                }
+                              }}
+                              alt={`Vista ampliada de ${focusedCamera.name}`}
+                              className={`h-full w-full object-contain ${
+                                focusedCamera.hasLiveVideo ? 'block' : 'hidden'
+                              }`}
+                            />
+                            {!focusedCamera.hasLiveVideo && (
+                              <div className="flex h-full w-full flex-col items-center justify-center p-6 text-center">
+                                <CameraOff className="h-9 w-9 text-slate-500" aria-hidden="true" />
+                                <p className="mt-3 text-sm font-semibold text-slate-200">
+                                  {focusedCamera.connected
+                                    ? 'La cámara del sensor está apagada'
+                                    : 'El sensor perdió conexión en vivo'}
+                                </p>
+                                {focusedCamera.connected && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      sendRemoteCameraCommand(focusedCamera.id, 'start_camera')
+                                    }
+                                    className="mt-4 inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700"
+                                  >
+                                    <Camera className="h-4 w-4" aria-hidden="true" />
+                                    <span>Encender Cámara</span>
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                            <div className="pointer-events-none absolute inset-x-0 top-0 flex items-center justify-between bg-gradient-to-b from-black/75 to-transparent px-4 py-3 text-xs font-mono text-white">
+                              <span>
+                                {focusedCamera.hasLiveVideo ? 'HD STREAM EN VIVO' : 'EN ESPERA'} ·{' '}
+                                {focusedCamera.facingMode === 'environment' ? 'Trasera' : 'Frontal'}
+                              </span>
+                              <span className="tabular-nums">
+                                CAMBIO: {focusedCamera.motionPct}%
+                              </span>
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-800 px-5 py-3.5 text-xs">
+                            <p className="text-slate-300 truncate max-w-md">
+                              {focusedCamera.lastObservation}
+                            </p>
+                            {focusedCamera.connected && (
+                              <div className="flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    sendRemoteCameraCommand(focusedCamera.id, 'flip_camera')
+                                  }
+                                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 font-medium text-slate-200 hover:bg-slate-700"
+                                >
+                                  <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                                  <span>Voltear cámara</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    sendRemoteCameraCommand(
+                                      focusedCamera.id,
+                                      focusedCamera.cameraActive ? 'stop_camera' : 'start_camera'
+                                    )
+                                  }
+                                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 font-medium text-slate-200 hover:bg-slate-700"
+                                >
+                                  {focusedCamera.cameraActive ? (
+                                    <>
+                                      <CameraOff className="h-3.5 w-3.5" aria-hidden="true" />
+                                      <span>Apagar cámara</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Camera className="h-3.5 w-3.5" aria-hidden="true" />
+                                      <span>Encender cámara</span>
+                                    </>
+                                  )}
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </>
+                );
+              })()}
 
               {/* AI Camera Card */}
               <div className="overflow-hidden rounded-2xl border border-slate-800 bg-slate-900/80">

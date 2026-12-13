@@ -1,8 +1,11 @@
 import 'dotenv/config';
 import express from 'express';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { WebSocket, WebSocketServer } from 'ws';
 import { GoogleGenAI, Type, ThinkingLevel } from '@google/genai';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -12,6 +15,19 @@ const PORT = 3000;
 const app = express();
 
 app.use(express.json({ limit: '6mb' }));
+
+function readFirebaseProjectId(): string {
+  try {
+    const configPath = path.resolve(__dirname, 'firebase-applet-config.json');
+    const raw = fs.readFileSync(configPath, 'utf8');
+    const parsed = JSON.parse(raw) as { projectId?: string };
+    return typeof parsed.projectId === 'string' ? parsed.projectId.trim() : '';
+  } catch {
+    return '';
+  }
+}
+
+const FIREBASE_PROJECT_ID = readFirebaseProjectId();
 
 function getGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -291,6 +307,177 @@ app.get('/api/venezuela-quakes', async (_req, res) => {
   }
 });
 
+interface CertCache {
+  certs: Record<string, string>;
+  expiresAt: number;
+}
+
+let firebaseCertCache: CertCache | null = null;
+
+async function getFirebasePublicCerts(forceRefresh = false): Promise<Record<string, string>> {
+  const now = Date.now();
+  if (!forceRefresh && firebaseCertCache && now < firebaseCertCache.expiresAt) {
+    return firebaseCertCache.certs;
+  }
+
+  const res = await fetch(
+    'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com',
+    { signal: AbortSignal.timeout(7000) }
+  );
+  if (!res.ok) {
+    throw new Error(`No se pudieron obtener certificados de Firebase (${res.status}).`);
+  }
+
+  const certs = (await res.json()) as Record<string, string>;
+  const cacheControl = res.headers.get('cache-control') ?? '';
+  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
+  const maxAgeSec = maxAgeMatch ? Math.max(60, Number(maxAgeMatch[1])) : 3600;
+  firebaseCertCache = {
+    certs,
+    expiresAt: now + maxAgeSec * 1000,
+  };
+  return certs;
+}
+
+async function verifyFirebaseIdToken(idToken: string): Promise<{ uid: string }> {
+  if (!FIREBASE_PROJECT_ID) {
+    throw new Error('Falta projectId de Firebase en el servidor.');
+  }
+  const parts = idToken.split('.');
+  if (parts.length !== 3) {
+    throw new Error('Token Firebase inválido.');
+  }
+
+  const [headerB64, payloadB64, signatureB64] = parts;
+  const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8')) as {
+    alg?: string;
+    kid?: string;
+  };
+  const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+    aud?: string;
+    iss?: string;
+    sub?: string;
+    exp?: number;
+    iat?: number;
+    email_verified?: boolean;
+  };
+
+  if (header.alg !== 'RS256' || typeof header.kid !== 'string' || !header.kid) {
+    throw new Error('Algoritmo o kid de token inválido.');
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (
+    payload.aud !== FIREBASE_PROJECT_ID ||
+    payload.iss !== `https://securetoken.google.com/${FIREBASE_PROJECT_ID}` ||
+    typeof payload.sub !== 'string' ||
+    !payload.sub ||
+    payload.sub.length > 128 ||
+    payload.email_verified !== true ||
+    typeof payload.exp !== 'number' ||
+    payload.exp <= nowSec ||
+    typeof payload.iat !== 'number' ||
+    payload.iat > nowSec + 300
+  ) {
+    throw new Error('Token Firebase expirado o no autorizado.');
+  }
+
+  let certs = await getFirebasePublicCerts(false);
+  let cert = certs[header.kid];
+  if (!cert) {
+    certs = await getFirebasePublicCerts(true);
+    cert = certs[header.kid];
+  }
+  if (!cert) {
+    throw new Error('Certificado de firma Firebase desconocido.');
+  }
+
+  const verifier = crypto.createVerify('RSA-SHA256');
+  verifier.update(`${headerB64}.${payloadB64}`);
+  verifier.end();
+  const sigBuf = Buffer.from(signatureB64, 'base64url');
+  if (!verifier.verify(cert, sigBuf)) {
+    throw new Error('Firma del token Firebase inválida.');
+  }
+
+  return { uid: payload.sub };
+}
+
+type WsRole = 'principal' | 'sensor';
+
+interface CameraClient {
+  ws: WebSocket;
+  uid: string;
+  deviceId: string;
+  role: WsRole;
+  sensorName: string;
+  cameraActive: boolean;
+  watching: boolean;
+  motionPct: number;
+  facingMode: 'environment' | 'user';
+  focusedSensorId: string | null;
+  lastFrame: { dataUrl: string; motionPct: number; ts: number } | null;
+  isAlive: boolean;
+}
+
+const cameraRooms = new Map<string, Set<CameraClient>>();
+
+function safeSendWs(ws: WebSocket, payload: unknown): void {
+  if (ws.readyState === WebSocket.OPEN) {
+    try {
+      ws.send(JSON.stringify(payload));
+    } catch {
+      // Socket closing
+    }
+  }
+}
+
+function broadcastRoomPresence(uid: string): void {
+  const room = cameraRooms.get(uid);
+  if (!room) return;
+
+  const principals = [...room].filter((c) => c.role === 'principal');
+  const sensors = [...room].filter((c) => c.role === 'sensor');
+
+  const sensorSummary = sensors.map((s) => ({
+    id: s.deviceId,
+    name: s.sensorName,
+    cameraActive: s.cameraActive,
+    watching: s.watching,
+    motionPct: s.motionPct,
+    facingMode: s.facingMode,
+    updatedAt: Date.now(),
+  }));
+
+  for (const p of principals) {
+    safeSendWs(p.ws, {
+      type: 'sensors_presence',
+      sensors: sensorSummary,
+    });
+  }
+
+  const watchersCount = principals.length;
+  for (const s of sensors) {
+    const focusedByPrincipal = principals.some((p) => p.focusedSensorId === s.deviceId);
+    safeSendWs(s.ws, {
+      type: 'watchers',
+      count: watchersCount,
+      focused: focusedByPrincipal,
+    });
+  }
+}
+
+function removeCameraClient(client: CameraClient): void {
+  const room = cameraRooms.get(client.uid);
+  if (!room) return;
+  const deleted = room.delete(client);
+  if (room.size === 0) {
+    cameraRooms.delete(client.uid);
+  } else if (deleted) {
+    broadcastRoomPresence(client.uid);
+  }
+}
+
 async function startServer() {
   const isProduction = process.env.NODE_ENV === 'production';
 
@@ -314,7 +501,304 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const httpServer = http.createServer(app);
+  const wss = new WebSocketServer({
+    noServer: true,
+    maxPayload: 350 * 1024,
+  });
+
+  httpServer.on('upgrade', (req, socket, head) => {
+    try {
+      const url = new URL(req.url || '/', 'http://127.0.0.1');
+      if (url.pathname === '/ws/camera-stream') {
+        wss.handleUpgrade(req, socket, head, (ws) => {
+          wss.emit('connection', ws, req);
+        });
+      }
+    } catch {
+      socket.destroy();
+    }
+  });
+
+  wss.on('connection', (ws) => {
+    let registeredClient: CameraClient | null = null;
+    let isAuthenticating = false;
+
+    const authTimeout = setTimeout(() => {
+      if (!registeredClient && ws.readyState === WebSocket.OPEN) {
+        safeSendWs(ws, { type: 'error', message: 'Tiempo de autenticación agotado.' });
+        ws.close(4001, 'Auth timeout');
+      }
+    }, 10_000);
+
+    ws.on('pong', () => {
+      if (registeredClient) {
+        registeredClient.isAlive = true;
+      }
+    });
+
+    ws.on('message', async (rawData) => {
+      let msg: Record<string, unknown>;
+      try {
+        const text = typeof rawData === 'string' ? rawData : rawData.toString('utf8');
+        msg = JSON.parse(text) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+
+      if (msg.type === 'hello') {
+        if (registeredClient || isAuthenticating) return;
+        isAuthenticating = true;
+        const idToken = typeof msg.idToken === 'string' ? msg.idToken.trim() : '';
+        const deviceId = typeof msg.deviceId === 'string' ? msg.deviceId.trim() : '';
+        const role: WsRole = msg.role === 'sensor' ? 'sensor' : 'principal';
+        const rawName = typeof msg.sensorName === 'string' ? msg.sensorName.trim().slice(0, 40) : '';
+        const sensorName = rawName || 'Sensor Extra';
+
+        if (!idToken || !/^[a-zA-Z0-9_-]{4,64}$/.test(deviceId)) {
+          isAuthenticating = false;
+          safeSendWs(ws, { type: 'error', message: 'Identificador de dispositivo inválido.' });
+          ws.close(4002, 'Invalid deviceId');
+          return;
+        }
+
+        try {
+          const { uid } = await verifyFirebaseIdToken(idToken);
+          if (ws.readyState !== WebSocket.OPEN) {
+            isAuthenticating = false;
+            return;
+          }
+
+          clearTimeout(authTimeout);
+
+          let room = cameraRooms.get(uid);
+          if (!room) {
+            room = new Set<CameraClient>();
+            cameraRooms.set(uid, room);
+          }
+
+          // Replace any stale connection from the exact same deviceId
+          for (const existing of [...room]) {
+            if (existing.deviceId === deviceId) {
+              room.delete(existing);
+              try {
+                existing.ws.close(4000, 'Replaced by newer connection');
+              } catch {
+                // Ignore
+              }
+            }
+          }
+
+          registeredClient = {
+            ws,
+            uid,
+            deviceId,
+            role,
+            sensorName,
+            cameraActive: Boolean(msg.cameraActive),
+            watching: Boolean(msg.watching),
+            motionPct:
+              typeof msg.motionPct === 'number' && Number.isFinite(msg.motionPct)
+                ? Math.min(100, Math.max(0, Math.round(msg.motionPct)))
+                : 0,
+            facingMode: msg.facingMode === 'user' ? 'user' : 'environment',
+            focusedSensorId: null,
+            lastFrame: null,
+            isAlive: true,
+          };
+
+          room.add(registeredClient);
+          safeSendWs(ws, { type: 'welcome', uid });
+          broadcastRoomPresence(uid);
+
+          // Immediately replay fresh cached frames to a newly-connected Principal
+          if (role === 'principal') {
+            const now = Date.now();
+            for (const peer of room) {
+              if (
+                peer.role === 'sensor' &&
+                peer.cameraActive &&
+                peer.lastFrame &&
+                now - peer.lastFrame.ts < 5_000
+              ) {
+                safeSendWs(ws, {
+                  type: 'frame',
+                  sensorId: peer.deviceId,
+                  sensorName: peer.sensorName,
+                  dataUrl: peer.lastFrame.dataUrl,
+                  motionPct: peer.lastFrame.motionPct,
+                  watching: peer.watching,
+                  facingMode: peer.facingMode,
+                  ts: peer.lastFrame.ts,
+                });
+              }
+            }
+          }
+          isAuthenticating = false;
+        } catch (err) {
+          isAuthenticating = false;
+          clearTimeout(authTimeout);
+          safeSendWs(ws, {
+            type: 'error',
+            message: err instanceof Error ? err.message : 'Autenticación rechazada.',
+          });
+          ws.close(4003, 'Unauthorized');
+        }
+        return;
+      }
+
+      if (!registeredClient) return;
+
+      if (msg.type === 'status') {
+        const nextRole: WsRole = msg.role === 'sensor' ? 'sensor' : 'principal';
+        const rawName = typeof msg.sensorName === 'string' ? msg.sensorName.trim().slice(0, 40) : '';
+        registeredClient.role = nextRole;
+        if (rawName) registeredClient.sensorName = rawName;
+        registeredClient.cameraActive = Boolean(msg.cameraActive);
+        registeredClient.watching = Boolean(msg.watching);
+        if (typeof msg.facingMode === 'string') {
+          registeredClient.facingMode = msg.facingMode === 'user' ? 'user' : 'environment';
+        }
+        if (typeof msg.motionPct === 'number' && Number.isFinite(msg.motionPct)) {
+          registeredClient.motionPct = Math.min(100, Math.max(0, Math.round(msg.motionPct)));
+        }
+        if (nextRole === 'principal' || !registeredClient.cameraActive) {
+          registeredClient.lastFrame = null;
+        }
+        broadcastRoomPresence(registeredClient.uid);
+        return;
+      }
+
+      if (msg.type === 'focus' && registeredClient.role === 'principal') {
+        registeredClient.focusedSensorId =
+          typeof msg.sensorId === 'string' && /^[a-zA-Z0-9_-]{4,64}$/.test(msg.sensorId)
+            ? msg.sensorId
+            : null;
+        broadcastRoomPresence(registeredClient.uid);
+        return;
+      }
+
+      if (msg.type === 'frame' && registeredClient.role === 'sensor') {
+        const dataUrl = typeof msg.dataUrl === 'string' ? msg.dataUrl : '';
+        if (!dataUrl.startsWith('data:image/jpeg;base64,') || dataUrl.length > 260_000) {
+          return;
+        }
+        const motionPct =
+          typeof msg.motionPct === 'number' && Number.isFinite(msg.motionPct)
+            ? Math.min(100, Math.max(0, Math.round(msg.motionPct)))
+            : registeredClient.motionPct;
+        const ts = Date.now();
+
+        registeredClient.cameraActive = true;
+        registeredClient.watching = Boolean(msg.watching);
+        registeredClient.motionPct = motionPct;
+        if (typeof msg.facingMode === 'string') {
+          registeredClient.facingMode = msg.facingMode === 'user' ? 'user' : 'environment';
+        }
+        registeredClient.lastFrame = { dataUrl, motionPct, ts };
+
+        const room = cameraRooms.get(registeredClient.uid);
+        if (!room) return;
+
+        const outbound = JSON.stringify({
+          type: 'frame',
+          sensorId: registeredClient.deviceId,
+          sensorName: registeredClient.sensorName,
+          dataUrl,
+          motionPct,
+          watching: registeredClient.watching,
+          facingMode: registeredClient.facingMode,
+          ts,
+        });
+
+        for (const peer of room) {
+          if (
+            peer.role === 'principal' &&
+            peer.ws.readyState === WebSocket.OPEN &&
+            peer.ws.bufferedAmount < 512 * 1024
+          ) {
+            try {
+              peer.ws.send(outbound);
+            } catch {
+              // Ignore closing socket
+            }
+          }
+        }
+        return;
+      }
+
+      if (msg.type === 'command' && registeredClient.role === 'principal') {
+        const targetSensorId =
+          typeof msg.targetSensorId === 'string' ? msg.targetSensorId.trim() : '';
+        const action = msg.action;
+        if (
+          action !== 'start_camera' &&
+          action !== 'stop_camera' &&
+          action !== 'flip_camera'
+        ) {
+          return;
+        }
+        const room = cameraRooms.get(registeredClient.uid);
+        if (!room) return;
+
+        for (const peer of room) {
+          if (peer.role === 'sensor' && peer.deviceId === targetSensorId) {
+            safeSendWs(peer.ws, {
+              type: 'command',
+              action,
+              fromDeviceId: registeredClient.deviceId,
+            });
+          }
+        }
+      }
+    });
+
+    ws.on('close', () => {
+      clearTimeout(authTimeout);
+      if (registeredClient) {
+        removeCameraClient(registeredClient);
+        registeredClient = null;
+      }
+    });
+
+    ws.on('error', () => {
+      clearTimeout(authTimeout);
+      if (registeredClient) {
+        removeCameraClient(registeredClient);
+        registeredClient = null;
+      }
+    });
+  });
+
+  const heartbeatInterval = setInterval(() => {
+    for (const room of cameraRooms.values()) {
+      for (const client of [...room]) {
+        if (!client.isAlive) {
+          try {
+            client.ws.terminate();
+          } catch {
+            // Ignore
+          }
+          removeCameraClient(client);
+          continue;
+        }
+        client.isAlive = false;
+        if (client.ws.readyState === WebSocket.OPEN) {
+          try {
+            client.ws.ping();
+          } catch {
+            // Ignore
+          }
+        }
+      }
+    }
+  }, 25_000);
+
+  httpServer.on('close', () => {
+    clearInterval(heartbeatInterval);
+  });
+
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Rodri Cloud server listening on http://0.0.0.0:${PORT}`);
   });
 }
